@@ -16,7 +16,8 @@ import {
     TooEarlyToReport,
     NotValidPayout,
     PayoutNotActiveYet,
-    PayoutAlreadyPaid
+    PayoutAlreadyPaid,
+    AllPoliciesCoveredPerFlight
 } from "../src/FlightInsurance.sol";
 
 //TODO ADD TRANSFER FAILED TEST WITH MALICIOUS CONTRACT
@@ -53,10 +54,23 @@ contract FlightInsuranceTest is Test {
         assertEq(flightId, VALID_FLIGHT_ID);
         assertFalse(isAlreadyPaidOut);
 
-        (uint128 dt,) = flightInsurance.flights(VALID_FLIGHT_ID);
+        (uint128 dt,,) = flightInsurance.flights(VALID_FLIGHT_ID);
         assertEq(dt, validDepartureTime);
 
         assertEq(address(flightInsurance).balance, 100.1 ether);
+    }
+
+    function test_AllPoliciesCoveredPerFlight() public {
+        uint128 max = flightInsurance.MAX_POLICY_PER_FLIGHT();
+
+        for (uint160 i = 1; i <= max; i++) {
+            hoax(address(i), 0.1 ether); 
+            flightInsurance.buyPolicy{value: 0.1 ether}(VALID_FLIGHT_ID, validDepartureTime);
+        }
+
+        vm.prank(buyer);
+        vm.expectRevert(AllPoliciesCoveredPerFlight.selector);
+        flightInsurance.buyPolicy{value: 0.1 ether}(VALID_FLIGHT_ID, validDepartureTime);
     }
 
     function test_twoBuyersSameFlight() public {
@@ -78,7 +92,7 @@ contract FlightInsuranceTest is Test {
         assertEq(beneficiary, buyer2);
         assertEq(flightId, VALID_FLIGHT_ID);
 
-        (uint128 dt,) = flightInsurance.flights(VALID_FLIGHT_ID);
+        (uint128 dt,,) = flightInsurance.flights(VALID_FLIGHT_ID);
         assertEq(dt, validDepartureTime);
 
         assertEq(address(flightInsurance).balance, 100.2 ether);
@@ -163,7 +177,7 @@ contract FlightInsuranceTest is Test {
         vm.prank(flightReporter);
         flightInsurance.reportFlightStatus(VALID_FLIGHT_ID, FlightState.OnTime);
 
-        (, FlightState flightState) = flightInsurance.flights(VALID_FLIGHT_ID);
+        (, FlightState flightState,) = flightInsurance.flights(VALID_FLIGHT_ID);
 
         assertEq(uint8(flightState), uint8(FlightState.OnTime));
     }
@@ -187,7 +201,7 @@ contract FlightInsuranceTest is Test {
         vm.prank(owner);
         flightInsurance.reportFlightStatus(VALID_FLIGHT_ID, FlightState.OnTime);
 
-        (, FlightState flightState) = flightInsurance.flights(VALID_FLIGHT_ID);
+        (, FlightState flightState,) = flightInsurance.flights(VALID_FLIGHT_ID);
 
         assertEq(uint8(flightState), uint8(FlightState.OnTime));
     }
@@ -315,5 +329,11 @@ contract FlightInsuranceTest is Test {
         vm.prank(buyer);
         vm.expectRevert(PayoutAlreadyPaid.selector);
         flightInsurance.payOut(1);
+    }
+
+    function test_sweepNotOwner() public {
+        vm.prank(buyer);
+        vm.expectRevert(Unauthorized.selector);
+        flightInsurance.sweep();
     }
 }

@@ -11,6 +11,7 @@ contract DeployFlightInsurance is Script {
         address flightReporter = vm.envAddress("FLIGHT_REPORTER_ADDRESS");
 
         FlightInsurance flightInsurance = new FlightInsurance(msg.sender, flightReporter);
+        flightInsurance.fund{value:10 ether}();
         vm.stopBroadcast();
 
         console.log("FlightInsurance deployed to:", address(flightInsurance));

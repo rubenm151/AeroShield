@@ -25,6 +25,7 @@ struct Policy {
 struct Flight {
     uint128 departureTime;
     FlightState flightState;
+    uint128 maxPolicyCounter;
 }
 
 error InvalidAmount();
@@ -42,16 +43,20 @@ error InvalidFlightState();
 error NotValidPayout();
 error TransferFailed();
 error TooEarlyToReport();
+error PoolInsolvent();
+error AllPoliciesCoveredPerFlight();
 
 contract FlightInsurance {
     address public owner;
     address public flightReporter;
-    uint256 public nextPolicyId;
+    uint128 public nextPolicyId;
+    uint256 public reservedPayouts;
 
     uint128 public constant MIN_DELAY_FOR_PAYOUT = 45 minutes;
     uint128 public constant CUT_OFF_WINDOW = 24 hours;
     uint128 public constant POLICY_PREMIUM = 0.1 ether;
-    uint128 public constant PAYOUT_MULTIPLIER = POLICY_PREMIUM * 4;
+    uint128 public constant POLICY_PAYOUT = POLICY_PREMIUM * 4;
+    uint128 public constant MAX_POLICY_PER_FLIGHT = 70;
 
     mapping(uint256 => Policy) public policies;
     mapping(bytes32 => Flight) public flights;
@@ -71,7 +76,15 @@ contract FlightInsurance {
         address indexed beneficiary,
         uint256 payout
     );
+    event PolicyWithdrawn(
+        uint128 policyId,
+        bytes32 indexed _flightId,
+        address indexed beneficiary,
+        uint256 payout
+    );
+
     event PoolFunded(address indexed funder, uint256 amount);
+
     event FlightReporterChanged(
         address indexed oldReporter,
         address indexed newReporter
@@ -92,17 +105,17 @@ contract FlightInsurance {
     }
 
     modifier onlyOwner() {
-        require(msg.sender == owner);
+        if (msg.sender != owner) revert Unauthorized();
         _;
     }
-
-    receive() external payable {}
 
     function fund() external payable {
         if (msg.value == 0) revert InvalidAmount();
 
         emit PoolFunded(msg.sender, msg.value);
     }
+
+    receive() external payable {}
 
     function setFlightReporter(address _flightReporter) external onlyOwner {
         if (_flightReporter == address(0)) revert InvalidAddress();
@@ -136,16 +149,76 @@ contract FlightInsurance {
             revert ExistingFlightDepartureMismatch();
         }
 
+        if (flight.maxPolicyCounter >= MAX_POLICY_PER_FLIGHT) {
+            revert AllPoliciesCoveredPerFlight();
+        }
+        flight.maxPolicyCounter++;
+
         Policy storage policy = policies[policyId];
         policy.premium = POLICY_PREMIUM;
-        policy.payout = PAYOUT_MULTIPLIER;
+        policy.payout = POLICY_PAYOUT;
         policy.beneficiary = msg.sender;
         policy.flightId = _flightId;
         policy.isAlreadyPaidOut = false;
 
         nextPolicyId++;
+        reservedPayouts += POLICY_PAYOUT;
+        
+        if (address(this).balance < reservedPayouts) revert PoolInsolvent();
 
         emit PolicyBought(policy.beneficiary, policy.flightId, policyId);
+    }
+
+    function payOut(uint128 policyId) external {
+        if (policyId == 0) {
+            revert PolicyNotFound();
+        }
+
+        Policy storage policyToPayOut = policies[policyId];
+
+        if (policyToPayOut.beneficiary == address(0)) {
+            revert PolicyNotFound();
+        }
+
+        if (policyToPayOut.beneficiary != msg.sender) {
+            revert Unauthorized();
+        }
+
+        Flight storage flightToPayOut = flights[policyToPayOut.flightId];
+
+        if (
+            flightToPayOut.flightState != FlightState.Delayed &&
+            flightToPayOut.flightState != FlightState.Canceled
+        ) {
+            revert NotValidPayout();
+        }
+
+        if (
+            block.timestamp <
+            flightToPayOut.departureTime + MIN_DELAY_FOR_PAYOUT
+        ) {
+            revert PayoutNotActiveYet();
+        }
+
+        if (policyToPayOut.isAlreadyPaidOut) {
+            revert PayoutAlreadyPaid();
+        }
+
+        policyToPayOut.isAlreadyPaidOut = true;
+
+        reservedPayouts -= policyToPayOut.payout;
+
+        (bool ok, ) = msg.sender.call{value: policyToPayOut.payout}("");
+        if (!ok) {
+            revert TransferFailed();
+        }
+
+        emit PolicyPaidOut(
+            policyId,
+            policyToPayOut.flightId,
+            msg.sender,
+            policyToPayOut.payout
+        );
     }
 
     function reportFlightStatus(
@@ -180,95 +253,20 @@ contract FlightInsurance {
 
         flightToReport.flightState = _flightState;
 
+        if (_flightState == FlightState.OnTime) {
+            reservedPayouts -=
+                uint256(flightToReport.maxPolicyCounter) *
+                POLICY_PAYOUT;
+        }
+
         emit FlightReported(_flightId, _flightState);
     }
 
-    function payOut(uint128 policyId) external {
-        if (policyId == 0) {
-            revert PolicyNotFound();
-        }
+    function sweep() external onlyOwner {
+        uint256 surplus = address(this).balance - reservedPayouts;
+        if (surplus == 0) revert InvalidAmount();
 
-        Policy storage policyToPayOut = policies[policyId];
-
-        if (policyToPayOut.beneficiary == address(0)) {
-            revert PolicyNotFound();
-        }
-
-        if (policyToPayOut.beneficiary != msg.sender) {
-            revert Unauthorized();
-        }
-
-        Flight storage flightToPayOut = flights[policyToPayOut.flightId];
-
-        if (
-            flightToPayOut.flightState != FlightState.Delayed &&
-            flightToPayOut.flightState != FlightState.Canceled
-        ) {
-            revert NotValidPayout();
-        }
-
-        if (
-            block.timestamp <
-            flightToPayOut.departureTime + MIN_DELAY_FOR_PAYOUT
-        ) {
-            revert PayoutNotActiveYet();
-        }
-
-        if (policyToPayOut.isAlreadyPaidOut == true) {
-            revert PayoutAlreadyPaid();
-        }
-
-        policyToPayOut.isAlreadyPaidOut = true;
-
-        (bool ok, ) = msg.sender.call{value: policyToPayOut.payout}("");
-        if (!ok) {
-            revert TransferFailed();
-        }
-
-        emit PolicyPaidOut(
-            policyId,
-            policyToPayOut.flightId,
-            msg.sender,
-            policyToPayOut.payout
-        );
-    }
-
-    function withdraw(address user, uint128 policyId) external {
-        if (policyId == 0) {
-            revert PolicyNotFound();
-        }
-
-        Policy storage policyToPayOut = policies[policyId];
-
-        if (policyToPayOut.beneficiary == address(0)) {
-            revert PolicyNotFound();
-        }
-
-        if (policyToPayOut.beneficiary != msg.sender) {
-            revert Unauthorized();
-        }
-
-        Flight storage flightToPayOut = flights[policyToPayOut.flightId];
-
-        if (
-            flightToPayOut.flightState != FlightState.Delayed &&
-            flightToPayOut.flightState != FlightState.Canceled
-        ) {
-            revert NotValidPayout();
-        }
-
-        if (
-            block.timestamp <
-            flightToPayOut.departureTime + MIN_DELAY_FOR_PAYOUT
-        ) {
-            revert PayoutNotActiveYet();
-        }
-
-        if (policyToPayOut.isAlreadyPaidOut == true) {
-            revert PayoutAlreadyPaid();
-        }
-
-        (bool ok, ) = user.call{value: policyToPayOut.payout}("");
+        (bool ok, ) = msg.sender.call{value: surplus}("");
         if (!ok) {
             revert TransferFailed();
         }
